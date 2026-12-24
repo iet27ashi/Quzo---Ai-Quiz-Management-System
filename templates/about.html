@@ -50,8 +50,7 @@
             <div class="card h-100 border-0 shadow-sm">
                 <div class="card-body text-center p-4">
                     <div class="position-relative d-inline-block mb-3">
-                        <img src="{{ url_for('static', filename='img/team/shlok.jpg') }}" 
-                             onerror="this.onerror=null; this.src='https://ui-avatars.com/api/?name=Shlok+Gupta&background=0D8ABC&color=fff&size=200'"
+                        <img src="{{ url_for('static', filename='img/team/shlok.svg') }}" 
                              class="team-avatar rounded-circle" 
                              alt="Shlok Gupta"
                              style="width: 100px; height: 100px; object-fit: cover;">
@@ -75,8 +74,7 @@
             <div class="card h-100 border-0 shadow-sm">
                 <div class="card-body text-center p-4">
                     <div class="position-relative d-inline-block mb-3">
-                        <img src="{{ url_for('static', filename='img/team/rajiv.jpg') }}" 
-                             onerror="this.onerror=null; this.src='https://ui-avatars.com/api/?name=Rajiv+Kumar&background=0D8ABC&color=fff&size=200'"
+                        <img src="{{ url_for('static', filename='img/team/rajiv.svg') }}" 
                              class="team-avatar rounded-circle" 
                              alt="Rajiv Kumar"
                              style="width: 100px; height: 100px; object-fit: cover;">
@@ -100,8 +98,7 @@
             <div class="card h-100 border-0 shadow-sm">
                 <div class="card-body text-center p-4">
                     <div class="position-relative d-inline-block mb-3">
-                        <img src="{{ url_for('static', filename='img/team/shivam.jpg') }}" 
-                             onerror="this.onerror=null; this.src='https://ui-avatars.com/api/?name=Shivam+Shukla&background=0D8ABC&color=fff&size=200'"
+                        <img src="{{ url_for('static', filename='img/team/shivam.svg') }}" 
                              class="team-avatar rounded-circle" 
                              alt="Shivam Shukla"
                              style="width: 100px; height: 100px; object-fit: cover;">
@@ -125,8 +122,7 @@
             <div class="card h-100 border-0 shadow-sm">
                 <div class="card-body text-center p-4">
                     <div class="position-relative d-inline-block mb-3">
-                        <img src="{{ url_for('static', filename='img/team/aripta.jpg') }}" 
-                             onerror="this.onerror=null; this.src='https://ui-avatars.com/api/?name=Aripta+Tripaathi&background=0D8ABC&color=fff&size=200'"
+                        <img src="{{ url_for('static', filename='img/team/aripta.svg') }}" 
                              class="team-avatar rounded-circle" 
                              alt="Aripta Tripaathi"
                              style="width: 100px; height: 100px; object-fit: cover;">
@@ -150,8 +146,7 @@
             <div class="card h-100 border-0 shadow-sm">
                 <div class="card-body text-center p-4">
                     <div class="position-relative d-inline-block mb-3">
-                        <img src="{{ url_for('static', filename='img/team/akanksha.jpg') }}" 
-                             onerror="this.onerror=null; this.src='https://ui-avatars.com/api/?name=Akanksha+Kushwaha&background=0D8ABC&color=fff&size=200'"
+                        <img src="{{ url_for('static', filename='img/team/akanksha.svg') }}" 
                              class="team-avatar rounded-circle" 
                              alt="Akanksha Kushwaha"
                              style="width: 100px; height: 100px; object-fit: cover;">
@@ -174,7 +169,7 @@
         <div class="col-md-6 col-lg-4 mb-4">
             <div class="card h-100 border-0 shadow-sm">
                 <div class="card-body text-center p-4">
-                    <img src="https://ui-avatars.com/api/?name=Gauravv+Rathore&background=0D8ABC&color=fff&size=100" class="rounded-circle mb-3" alt="Gauravv Rathore">
+                    <img src="{{ url_for('static', filename='img/team/gaurav.svg') }}" class="team-avatar rounded-circle mb-3" alt="Gauravv Rathore" style="width: 100px; height: 100px; object-fit: cover;">
                     <h5 class="card-title">Gauravv Rathore</h5>
                     <p class="text-muted">Developer</p>
                     <div class="social-links">
@@ -202,6 +197,7 @@
                         Have a suggestion or found a bug? Let us know!
                     </p>
                     <form action="{{ url_for('about') }}" method="POST">
+                        <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
                         <div class="row">
                             <div class="col-md-6 mb-3">
                                 <label for="name" class="form-label">Your Name</label>

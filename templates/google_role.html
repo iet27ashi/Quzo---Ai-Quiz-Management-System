@@ -1,0 +1,119 @@
+{% extends "base.html" %}
+
+{% block content %}
+<style>
+    .oauth-role-wrapper {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        min-height: 80vh;
+        padding: 20px 15px;
+    }
+
+    .oauth-role-card {
+        background: var(--dark-gray);
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        border-radius: 12px;
+        padding: 32px 24px;
+        box-shadow: 0 5px 20px rgba(0, 0, 0, 0.2);
+        width: 100%;
+        max-width: 430px;
+        text-align: center;
+    }
+
+    .oauth-role-card h3 {
+        color: var(--text-primary);
+        font-weight: 700;
+        margin-bottom: 8px;
+    }
+
+    .oauth-role-card p {
+        color: var(--text-secondary);
+        margin-bottom: 24px;
+    }
+
+    .oauth-role-option {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        width: 100%;
+        padding: 14px 16px;
+        margin-bottom: 12px;
+        border-radius: 10px;
+        border: 1px solid rgba(255, 255, 255, 0.15);
+        background: rgba(255, 255, 255, 0.04);
+        color: var(--text-primary);
+        text-decoration: none;
+        text-align: left;
+        transition: all 0.2s ease;
+    }
+
+    .oauth-role-option:hover {
+        background: rgba(124, 77, 255, 0.16);
+        border-color: var(--primary-light);
+        color: #fff;
+        transform: translateY(-1px);
+    }
+
+    .oauth-role-option i {
+        font-size: 1.5rem;
+        color: var(--primary-light);
+    }
+
+    .oauth-role-option strong {
+        display: block;
+        font-size: 1.05rem;
+    }
+
+    .oauth-role-option small {
+        color: var(--text-secondary);
+    }
+
+    .oauth-cancel {
+        display: inline-block;
+        margin-top: 8px;
+        color: var(--text-secondary);
+        text-decoration: none;
+    }
+
+    .oauth-cancel:hover {
+        color: var(--primary-light);
+        text-decoration: underline;
+    }
+</style>
+
+<div class="oauth-role-wrapper">
+    <div class="oauth-role-card">
+        <div class="mb-3">
+            <svg width="42" height="42" viewBox="0 0 48 48" aria-hidden="true">
+                <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/>
+                <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/>
+                <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/>
+                <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/>
+            </svg>
+        </div>
+        <h3>Continue with Google</h3>
+        <p>Choose how you want to continue to Quzo.</p>
+
+        <a href="{{ url_for('google_login', role='student') }}" class="oauth-role-option">
+            <i class="bi bi-mortarboard-fill"></i>
+            <span>
+                <strong>Continue as Student</strong>
+                <small>Take quizzes and view your results</small>
+            </span>
+        </a>
+
+        <a href="{{ url_for('google_login', role='professor') }}" class="oauth-role-option">
+            <i class="bi bi-person-workspace"></i>
+            <span>
+                <strong>Continue as Professor</strong>
+                <small>Create and manage quizzes</small>
+            </span>
+        </a>
+
+        <a href="{{ url_for('login') }}" class="oauth-cancel">
+            <i class="bi bi-arrow-left me-1"></i> Back to login
+        </a>
+    </div>
+</div>
+{% endblock %}

@@ -5,7 +5,13 @@ from datetime import datetime
 
 import google.generativeai as genai
 
-DEFAULT_MODEL = os.environ.get('GEMINI_MODEL', 'gemini-1.5-flash')
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:  # pragma: no cover - python-dotenv is in requirements.txt
+    pass
+
+DEFAULT_MODEL = os.environ.get('GEMINI_MODEL') or 'gemini-2.5-flash'
 
 
 class APIKeyManager:
@@ -250,6 +256,13 @@ def generate_quiz_questions(topic, num_questions=10, difficulty='medium', max_re
             last_error = exc
             error_msg = str(exc).lower()
             print(f"Error on attempt {attempt + 1}: {exc}")
+
+            if 'free tier is not available' in error_msg or 'billing' in error_msg:
+                raise RuntimeError(
+                    'Your Gemini API project does not have access to the free tier. '
+                    'Enable billing in Google AI Studio or use an API key from a '
+                    'project with the Gemini API free tier enabled.'
+                ) from exc
 
             if api_key and any(
                 keyword in error_msg

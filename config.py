@@ -41,6 +41,12 @@ class Config:
 
     GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY')
 
+    # Google OAuth 2.0 (optional). Create credentials in Google Cloud Console
+    # and add the callback URL to the authorized redirect URIs.
+    GOOGLE_CLIENT_ID = os.environ.get('GOOGLE_CLIENT_ID')
+    GOOGLE_CLIENT_SECRET = os.environ.get('GOOGLE_CLIENT_SECRET')
+    GOOGLE_REDIRECT_URI = os.environ.get('GOOGLE_REDIRECT_URI')
+
     SQLALCHEMY_DATABASE_URI = _default_database_uri()
     SQLALCHEMY_TRACK_MODIFICATIONS = False
     SQLALCHEMY_ENGINE_OPTIONS = {'pool_pre_ping': True}

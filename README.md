@@ -60,6 +60,9 @@ You can access a live demo of this application at: [https://quzo.vercel.app](htt
    | `GEMINI_API_KEYS` | No | Comma-separated list of Gemini keys for rotation. Takes precedence when set. |
    | `DATABASE_URL` | Production: yes | SQLAlchemy database URL. `postgres://` is normalized automatically. `POSTGRES_URL` / `POSTGRES_PRISMA_URL` / `NEON_DATABASE_URL` are also accepted. |
    | `UPLOAD_FOLDER` | No | Directory for uploaded question images. Defaults to `static/uploads` locally and `/tmp/quzo-uploads` on Vercel. |
+   | `GOOGLE_CLIENT_ID` | No | Google OAuth 2.0 Web client ID, enables "Continue with Google" on login/register. |
+   | `GOOGLE_CLIENT_SECRET` | No | Google OAuth 2.0 Web client secret. |
+   | `GOOGLE_REDIRECT_URI` | No | Overrides the OAuth callback URL. Defaults to `<request host>/auth/google/callback`. |
 
 4. **Run the app**
    ```bash
@@ -67,6 +70,17 @@ You can access a live demo of this application at: [https://quzo.vercel.app](htt
    ```
    The app is served on `http://localhost:5100` by default (`PORT` overrides it).
    Tables are created automatically on first start.
+
+## Google OAuth Sign-In
+
+1. Go to the [Google Cloud Console](https://console.cloud.google.com/apis/credentials) and create an **OAuth 2.0 Client ID** of type **Web application**.
+2. Add these **Authorized redirect URIs**:
+   - Local: `http://localhost:5100/auth/google/callback`
+   - Production: `https://<your-domain>/auth/google/callback`
+3. Set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` in `.env` (or your hosting provider's environment variables). `GOOGLE_REDIRECT_URI` is optional; set it if the app's auto-generated callback URL is behind a proxy or custom domain.
+4. Restart the app and use **Continue with Google** on the login/register pages.
+
+New Google users are created automatically as students by default; on the registration page, the selected role (Student/Professor) is used for Google sign-up.
 
 ## Configuration Notes
 

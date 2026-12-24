@@ -1,14 +1,25 @@
 import csv
 import io
 import json
+import math
 import os
 import random
 import re
+import secrets
 import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from functools import wraps
 from io import StringIO
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:  # pragma: no cover - python-dotenv is in requirements.txt
+    pass
 
 import google.generativeai as genai
 from flask import (
@@ -87,6 +98,95 @@ USERNAME_RE = re.compile(r'^[A-Za-z0-9._-]{3,30}$')
 PASSWORD_RE = re.compile(
     r'^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[^A-Za-z0-9]).{8,}$'
 )
+ALLOWED_IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp'}
+
+
+def _csrf_token():
+    """Return (and lazily create) the per-session CSRF token."""
+    token = session.get('_csrf_token')
+    if not token:
+        token = secrets.token_hex(32)
+        session['_csrf_token'] = token
+    return token
+
+
+@app.before_request
+def _csrf_protect():
+    if request.method in ('POST', 'PUT', 'PATCH', 'DELETE'):
+        expected = session.get('_csrf_token')
+        supplied = (
+            request.form.get('_csrf_token')
+            or request.headers.get('X-CSRFToken')
+            or request.headers.get('X-CSRF-Token')
+            or ''
+        )
+        if not expected or not supplied or not secrets.compare_digest(str(expected), str(supplied)):
+            abort(400, description='Missing or invalid CSRF token.')
+
+
+app.jinja_env.globals['csrf_token'] = _csrf_token
+
+
+def _parse_deadline_field(value, tz_offset_raw=None):
+    """Parse a datetime-local value (user's local time) into naive UTC."""
+    if not value:
+        return None
+    dt = datetime.strptime(value, "%Y-%m-%dT%H:%M")
+    if tz_offset_raw not in (None, ''):
+        try:
+            offset_minutes = int(tz_offset_raw)
+        except (TypeError, ValueError):
+            offset_minutes = None
+        if offset_minutes is not None and -900 <= offset_minutes <= 900:
+            # JS getTimezoneOffset() = UTC - local, so local + offset = UTC.
+            return dt + timedelta(minutes=offset_minutes)
+    # Fallback for clients without JS: treat the value as server-local time.
+    return dt.astimezone().astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def _regrade_quiz_results(quiz, professor_id=None, log_changes=False):
+    """Recompute answer correctness and result scores for a quiz.
+
+    Returns the number of results that were updated.
+    """
+    marks_correct, marks_incorrect = _marks_scheme(quiz)
+    total_questions = Question.query.filter_by(quiz_id=quiz.id).count()
+    results = Result.query.filter_by(quiz_id=quiz.id).all()
+    updated = 0
+
+    for result in results:
+        old_score = result.score
+        answers = StudentAnswer.query.filter_by(
+            quiz_id=quiz.id, student_id=result.student_id
+        ).all()
+        score = 0.0
+        for ans in answers:
+            question = db.session.get(Question, ans.question_id)
+            if question is None:
+                continue
+            if not ans.selected_option:
+                continue
+            is_correct = bool(
+                question.correct_option
+                and str(ans.selected_option).lower() == str(question.correct_option).lower()
+            )
+            ans.is_correct = is_correct
+            score += marks_correct if is_correct else marks_incorrect
+
+        score = round(score, 2)
+        if log_changes and professor_id is not None and old_score != score:
+            db.session.add(RegradeLog(
+                quiz_id=quiz.id,
+                student_id=result.student_id,
+                old_score=old_score,
+                new_score=score,
+                regraded_by=professor_id,
+            ))
+        result.score = score
+        result.total_questions = total_questions
+        updated += 1
+
+    return updated
 
 
 def user_utils_valid_username(username):
@@ -123,6 +223,9 @@ def _save_upload(file_storage):
     filename = secure_filename(file_storage.filename)
     if not filename:
         raise ValueError('Invalid file name.')
+    ext = os.path.splitext(filename)[1].lower()
+    if ext not in ALLOWED_IMAGE_EXTENSIONS:
+        raise ValueError('Unsupported image file type. Use PNG, JPG, GIF, WEBP or BMP.')
     # Avoid collisions between professors uploading files with the same name.
     filename = f"{uuid.uuid4().hex[:10]}_{filename}"
     folder = app.config['UPLOAD_FOLDER']
@@ -200,10 +303,17 @@ def login_required(f):
             return redirect(url_for('login'))
 
         # The account may have been deleted while the session was still alive.
-        if db.session.get(User, user_id) is None:
+        user = db.session.get(User, user_id)
+        if user is None:
             session.clear()
             flash('Your account is no longer available. Please log in again.', 'warning')
             return redirect(url_for('login'))
+
+        # Keep role/username in sync with the database (roles may have changed).
+        if session.get('user_role') != user.role:
+            session['user_role'] = user.role
+        if session.get('username') != user.username:
+            session['username'] = user.username
 
         return f(*args, **kwargs)
 
@@ -454,6 +564,33 @@ def forgot_password():
         
     return render_template('forgot_password.html')
 
+def _start_user_session(user):
+    """Start a clean authenticated session for the given user."""
+    session.clear()
+    session['user_id'] = user.id
+    session['user_role'] = user.role
+    session['username'] = user.username
+
+
+def _redirect_after_login(user):
+    if user.role == 'professor':
+        return redirect(url_for('professor_dashboard'))
+    return redirect(url_for('student_dashboard'))
+
+
+def _google_oauth_configured():
+    return bool(
+        current_app.config.get('GOOGLE_CLIENT_ID')
+        and current_app.config.get('GOOGLE_CLIENT_SECRET')
+    )
+
+
+def _google_redirect_uri():
+    return current_app.config.get('GOOGLE_REDIRECT_URI') or url_for(
+        'google_callback', _external=True
+    )
+
+
 @app.route('/login', methods=['GET', 'POST'])
 def login():
     if 'user_id' in session:
@@ -471,22 +608,151 @@ def login():
 
         if user and user.check_password(password):
             # Start a clean session on login to avoid carrying over stale state.
-            session.clear()
-            session['user_id'] = user.id
-            session['user_role'] = user.role
-            session['username'] = user.username
+            _start_user_session(user)
             flash(f'Welcome back, {user.username}!', 'success')
-            # Redirect based on role
-            if user.role == 'professor':
-                return redirect(url_for('professor_dashboard'))
-            else:
-                return redirect(url_for('student_dashboard'))
-            # If using Flask-Login: login_user(user) # Handles session management
+            return _redirect_after_login(user)
         else:
             flash('Invalid username or password.', 'danger')
             return redirect(url_for('login'))
 
     return render_template('login.html', title='Login')
+
+
+@app.route('/auth/google')
+def google_login():
+    if 'user_id' in session:
+        return redirect(url_for('index'))
+    if not _google_oauth_configured():
+        flash('Google sign-in is not configured. Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.', 'warning')
+        return redirect(url_for('login'))
+
+    role = (request.args.get('role') or '').strip().lower()
+    if role not in ('student', 'professor'):
+        return render_template('google_role.html', title='Continue with Google')
+
+    state = secrets.token_urlsafe(32)
+    session['google_oauth_state'] = state
+    session['google_oauth_role'] = role
+
+    params = {
+        'client_id': current_app.config['GOOGLE_CLIENT_ID'],
+        'redirect_uri': _google_redirect_uri(),
+        'response_type': 'code',
+        'scope': 'openid email profile',
+        'state': state,
+        'access_type': 'online',
+        'prompt': 'select_account',
+    }
+    auth_url = 'https://accounts.google.com/o/oauth2/v2/auth?' + urllib.parse.urlencode(params)
+    return redirect(auth_url)
+
+
+@app.route('/auth/google/callback')
+def google_callback():
+    if 'user_id' in session:
+        return redirect(url_for('index'))
+
+    expected_state = session.pop('google_oauth_state', None)
+    requested_role = session.pop('google_oauth_role', 'student') or 'student'
+
+    if not _google_oauth_configured():
+        flash('Google sign-in is not configured.', 'danger')
+        return redirect(url_for('login'))
+
+    if request.args.get('error'):
+        flash('Google sign-in was cancelled.', 'warning')
+        return redirect(url_for('login'))
+
+    state = request.args.get('state') or ''
+    if not expected_state or not state or not secrets.compare_digest(str(expected_state), str(state)):
+        flash('Google sign-in session expired or is invalid. Please try again.', 'danger')
+        return redirect(url_for('login'))
+
+    code = request.args.get('code')
+    if not code:
+        flash('Google did not return an authorization code.', 'danger')
+        return redirect(url_for('login'))
+
+    redirect_uri = _google_redirect_uri()
+    token_payload = urllib.parse.urlencode({
+        'code': code,
+        'client_id': current_app.config['GOOGLE_CLIENT_ID'],
+        'client_secret': current_app.config['GOOGLE_CLIENT_SECRET'],
+        'redirect_uri': redirect_uri,
+        'grant_type': 'authorization_code',
+    }).encode('utf-8')
+
+    try:
+        token_request = urllib.request.Request(
+            'https://oauth2.googleapis.com/token',
+            data=token_payload,
+            headers={
+                'Content-Type': 'application/x-www-form-urlencoded',
+                'Accept': 'application/json',
+            },
+            method='POST',
+        )
+        with urllib.request.urlopen(token_request, timeout=15) as response:
+            token_data = json.loads(response.read().decode('utf-8'))
+
+        access_token = token_data.get('access_token')
+        if not access_token:
+            raise ValueError('No access token returned by Google.')
+
+        userinfo_request = urllib.request.Request(
+            'https://www.googleapis.com/oauth2/v3/userinfo',
+            headers={
+                'Authorization': f'Bearer {access_token}',
+                'Accept': 'application/json',
+            },
+            method='GET',
+        )
+        with urllib.request.urlopen(userinfo_request, timeout=15) as response:
+            profile = json.loads(response.read().decode('utf-8'))
+    except (urllib.error.URLError, TimeoutError, ValueError, KeyError, json.JSONDecodeError) as e:
+        app.logger.error(f"Google OAuth error: {e}")
+        flash('Could not complete Google sign-in. Please try again.', 'danger')
+        return redirect(url_for('login'))
+
+    email = (profile.get('email') or '').strip().lower()
+    if not email or not profile.get('email_verified'):
+        flash('Your Google account email is not verified.', 'danger')
+        return redirect(url_for('login'))
+
+    user = User.query.filter(db.func.lower(User.email) == email).first()
+    if user is None:
+        base_username = re.sub(r'[^A-Za-z0-9._-]', '', email.split('@', 1)[0])[:30]
+        if len(base_username) < 3:
+            base_username = (base_username + 'user')[:30]
+        username = base_username
+        suffix = 1
+        while User.query.filter_by(username=username).first():
+            suffix += 1
+            suffix_str = str(suffix)
+            username = f"{base_username[:30 - len(suffix_str)]}{suffix_str}"
+
+        role = requested_role if requested_role in ('student', 'professor') else 'student'
+        user = User(username=username, email=email, role=role)
+        # Google accounts have no local password; set an unusable random one.
+        user.set_password(secrets.token_urlsafe(32))
+        db.session.add(user)
+        db.session.commit()
+        welcome_message = f'Welcome to Quzo, {user.username}! Your account was created with Google.'
+    else:
+        # Accounts created via Google have no local security question/password.
+        # Allow them to switch between Student and Professor from the role chooser.
+        if (
+            user.security_question is None
+            and user.security_answer_hash is None
+            and user.role != requested_role
+        ):
+            user.role = requested_role
+            db.session.commit()
+        welcome_message = f'Welcome back, {user.username}!'
+
+    _start_user_session(user)
+    flash(welcome_message, 'success')
+    return _redirect_after_login(user)
 
 @app.route('/ai_quiz_generator', methods=['GET', 'POST'])
 @login_required
@@ -540,11 +806,14 @@ def ai_quiz_generator():
                 time_limit_value = int(time_limit) if time_limit and str(time_limit).isdigit() else None
                 if time_limit_value is not None and time_limit_value < 1:
                     time_limit_value = None
-                if marks_correct <= 0:
+                if not math.isfinite(marks_correct) or marks_correct <= 0:
                     flash('Marks for a correct answer must be greater than zero.', 'danger')
                     return redirect(url_for('ai_quiz_generator'))
+                if not math.isfinite(marks_incorrect) or marks_incorrect > 0:
+                    flash('Marks for an incorrect answer must be zero or negative.', 'danger')
+                    return redirect(url_for('ai_quiz_generator'))
 
-                access_code = (request.form.get('access_code') or '').strip() or None
+                access_code = (request.form.get('access_code') or '').strip()[:50] or None
                 new_quiz = Quiz(
                     title=quiz_title,
                     time_limit=time_limit_value,
@@ -621,7 +890,7 @@ def ai_quiz_generator():
 
     return render_template('ai_quiz_generator.html')
 
-@app.route('/logout')
+@app.route('/logout', methods=['POST'])
 @login_required
 def logout():
     session.clear()
@@ -700,7 +969,13 @@ def professor_dashboard():
     for quiz in quizzes:
         results = Result.query.filter_by(quiz_id=quiz.id).all()
         attempts = len(results)
-        avg_score = round(sum(r.score for r in results) / attempts, 2) if attempts > 0 else 0
+        marks_correct, _ = _marks_scheme(quiz)
+        percentages = []
+        for r in results:
+            max_marks = (r.total_questions or 0) * marks_correct
+            pct = (r.score * 100 / max_marks) if max_marks > 0 else 0
+            percentages.append(max(0.0, min(100.0, pct)))
+        avg_score = round(sum(percentages) / attempts, 2) if attempts > 0 else 0
         quiz_analytics.append({
             'quiz_id': quiz.id,
             'quiz_title': quiz.title,
@@ -731,7 +1006,7 @@ def access_quiz(quiz_id):
         if request.method == 'POST':
             entered_code = (request.form.get('access_code') or '').strip()
             if entered_code == quiz.access_code:
-                session[f'quiz_code_passed_{quiz_id}'] = True
+                session[f'quiz_code_passed_{quiz_id}'] = entered_code
                 return redirect(url_for('take_quiz', quiz_id=quiz_id))
             flash("Incorrect access code.", "danger")
         return render_template('enter_quiz_code.html', quiz=quiz)
@@ -898,29 +1173,35 @@ def create_quiz():
 
         try:
             # Parse time limit
-            time_limit_raw = request.form.get('time_limit')
-            time_limit = int(time_limit_raw) if time_limit_raw and time_limit_raw.isdigit() else None
+            time_limit_raw = (request.form.get('time_limit') or '').strip()
+            time_limit = int(time_limit_raw) if time_limit_raw.isdigit() else None
             if time_limit is not None and time_limit < 1:
                 time_limit = None
-            deadline = None
             deadline_str = request.form.get('deadline')
+            try:
+                deadline = _parse_deadline_field(
+                    deadline_str, request.form.get('timezone_offset')
+                )
+            except ValueError:
+                flash("Invalid deadline format.", "danger")
+                return redirect(url_for('create_quiz'))
             access_code = (request.form.get('access_code') or '').strip()[:50] or None
 
-            # ✅ New: Parse marking scheme
-            marks_correct = float(request.form.get('marks_correct', 1.0))
-            marks_incorrect = float(request.form.get('marks_incorrect', 0.0))
-            if marks_correct <= 0:
+            # Parse marking scheme
+            try:
+                marks_correct = float(request.form.get('marks_correct', 1.0))
+                marks_incorrect = float(request.form.get('marks_incorrect', 0.0))
+            except (TypeError, ValueError):
+                flash('Marks must be valid numbers.', 'danger')
+                return redirect(url_for('create_quiz'))
+            if not math.isfinite(marks_correct) or marks_correct <= 0:
                 flash('Marks for a correct answer must be greater than zero.', 'danger')
                 return redirect(url_for('create_quiz'))
+            if not math.isfinite(marks_incorrect) or marks_incorrect > 0:
+                flash('Marks for an incorrect answer must be zero or negative.', 'danger')
+                return redirect(url_for('create_quiz'))
 
-            if deadline_str:
-                try:
-                    deadline = datetime.strptime(deadline_str, "%Y-%m-%dT%H:%M")
-                except ValueError:
-                    flash("Invalid deadline format.", "danger")
-                    return redirect(url_for('create_quiz'))
-
-            # ✅ Create the Quiz object with marking scheme
+            # Create the Quiz object with marking scheme
             new_quiz = Quiz(
                 title=title,
                 professor_id=session['user_id'],
@@ -933,18 +1214,22 @@ def create_quiz():
             db.session.add(new_quiz)
             db.session.flush()  # Get new_quiz.id
 
-            # Process questions
+            # Process questions. Collect submitted indices instead of stopping at
+            # the first gap, because removing a block leaves holes in numbering.
+            question_indices = set()
+            for key in list(request.form.keys()) + list(request.files.keys()):
+                match = re.match(r'^q(\d+)_(text|image|opt_[abcd]|correct)$', key)
+                if match:
+                    question_indices.add(int(match.group(1)))
+
             question_count = 0
-            i = 1
-            while True:
+            for i in sorted(question_indices):
                 q_text = (request.form.get(f'q{i}_text') or '').strip()
                 q_image_file = request.files.get(f'q{i}_image')
                 has_image = bool(q_image_file and q_image_file.filename)
 
                 if not q_text and not has_image:
-                    break
-
-                image_filename = _save_upload(q_image_file) if has_image else None
+                    continue
 
                 opt_a = (request.form.get(f'q{i}_opt_a') or '').strip()
                 opt_b = (request.form.get(f'q{i}_opt_b') or '').strip()
@@ -962,6 +1247,8 @@ def create_quiz():
                     db.session.rollback()
                     return redirect(url_for('create_quiz'))
 
+                image_filename = _save_upload(q_image_file) if has_image else None
+
                 new_question = Question(
                     quiz_id=new_quiz.id,
                     text=q_text or None,
@@ -974,7 +1261,6 @@ def create_quiz():
                 )
                 db.session.add(new_question)
                 question_count += 1
-                i += 1
 
             if question_count == 0:
                 flash('A quiz must have at least one question.', 'danger')
@@ -1095,7 +1381,7 @@ def mark_seen_questions(quiz_id):
 @professor_required
 def edit_quiz(quiz_id):
     quiz = _owned_quiz_or_404(quiz_id)
-    questions = quiz.questions
+    questions = list(quiz.questions)
 
     if request.method == 'POST':
         try:
@@ -1105,14 +1391,49 @@ def edit_quiz(quiz_id):
                 return redirect(request.url)
             quiz.title = title
 
-            time_limit = request.form.get('time_limit')
-            quiz.time_limit = int(time_limit) if time_limit and time_limit.isdigit() else None
+            time_limit = (request.form.get('time_limit') or '').strip()
+            parsed_time_limit = int(time_limit) if time_limit.isdigit() else None
+            quiz.time_limit = parsed_time_limit if parsed_time_limit and parsed_time_limit > 0 else None
 
             # Update access code (empty string means remove access code)
             access_code = (request.form.get('access_code') or '').strip()[:50]
             quiz.access_code = access_code or None
 
-            kept_question_ids = []
+            if 'marks_correct' in request.form:
+                try:
+                    marks_correct = float(request.form.get('marks_correct'))
+                except (TypeError, ValueError):
+                    db.session.rollback()
+                    flash('Marks must be valid numbers.', 'danger')
+                    return redirect(request.url)
+                if not math.isfinite(marks_correct) or marks_correct <= 0:
+                    db.session.rollback()
+                    flash('Marks for a correct answer must be greater than zero.', 'danger')
+                    return redirect(request.url)
+                quiz.marks_correct = marks_correct
+
+            if 'marks_incorrect' in request.form:
+                try:
+                    marks_incorrect = float(request.form.get('marks_incorrect'))
+                except (TypeError, ValueError):
+                    db.session.rollback()
+                    flash('Marks must be valid numbers.', 'danger')
+                    return redirect(request.url)
+                if not math.isfinite(marks_incorrect) or marks_incorrect > 0:
+                    db.session.rollback()
+                    flash('Marks for an incorrect answer must be zero or negative.', 'danger')
+                    return redirect(request.url)
+                quiz.marks_incorrect = marks_incorrect
+
+            if 'deadline' in request.form:
+                try:
+                    quiz.deadline = _parse_deadline_field(
+                        request.form.get('deadline'), request.form.get('timezone_offset')
+                    )
+                except ValueError:
+                    db.session.rollback()
+                    flash("Invalid deadline format.", "danger")
+                    return redirect(request.url)
 
             # 1. Update existing questions
             for question in questions:
@@ -1134,9 +1455,6 @@ def edit_quiz(quiz_id):
                 question.correct_option = correct_val or None
 
                 image_file = request.files.get(f'q{q_id}_image')
-                if image_file and image_file.filename:
-                    question.image = _save_upload(image_file)
-
                 if not all([
                     question.option_a,
                     question.option_b,
@@ -1148,18 +1466,22 @@ def edit_quiz(quiz_id):
                     flash(f"All options and a valid correct answer are required for question ID {q_id}.", 'danger')
                     return redirect(request.url)
 
-                kept_question_ids.append(question.id)
+                if image_file and image_file.filename:
+                    question.image = _save_upload(image_file)
 
-            # 2. Add new questions
-            i = 1
-            while True:
+            # 2. Add new questions (collect indices so gaps don't stop processing)
+            new_indices = set()
+            for key in list(request.form.keys()) + list(request.files.keys()):
+                match = re.match(r'^new_q(\d+)_(text|image|opt_[abcd]|correct)$', key)
+                if match:
+                    new_indices.add(int(match.group(1)))
+
+            for i in sorted(new_indices):
                 new_q_text = (request.form.get(f'new_q{i}_text') or '').strip()
                 new_q_image = request.files.get(f'new_q{i}_image')
                 has_image = bool(new_q_image and new_q_image.filename)
                 if not new_q_text and not has_image:
-                    break
-
-                image_filename = _save_upload(new_q_image) if has_image else None
+                    continue
 
                 opt_a = (request.form.get(f'new_q{i}_opt_a') or '').strip()
                 opt_b = (request.form.get(f'new_q{i}_opt_b') or '').strip()
@@ -1172,6 +1494,8 @@ def edit_quiz(quiz_id):
                     flash(f"All options and a valid correct answer are required for new question {i}.", 'danger')
                     return redirect(request.url)
 
+                image_filename = _save_upload(new_q_image) if has_image else None
+
                 new_question = Question(
                     quiz_id=quiz.id,
                     text=new_q_text or None,
@@ -1183,41 +1507,15 @@ def edit_quiz(quiz_id):
                     correct_option=correct,
                 )
                 db.session.add(new_question)
-                i += 1
 
             quiz.last_updated = datetime.utcnow()
-            db.session.commit()
-            flash('Quiz and questions updated successfully.', 'success')
+            db.session.flush()
 
-            # 3. Regrade every answer against the current correct options.
-            all_answers = StudentAnswer.query.filter_by(quiz_id=quiz.id).all()
-            for ans in all_answers:
-                q = db.session.get(Question, ans.question_id)
-                if q is None:
-                    db.session.delete(ans)
-                    continue
-                if q.correct_option:
-                    ans.is_correct = bool(
-                        ans.selected_option
-                        and ans.selected_option.lower() == q.correct_option.lower()
-                    )
-
-            # 4. Recompute results for every student, including all-skipped ones.
-            marks_correct, marks_incorrect = _marks_scheme(quiz)
-            results = Result.query.filter_by(quiz_id=quiz.id).all()
-            for result in results:
-                answers = StudentAnswer.query.filter_by(
-                    quiz_id=quiz.id, student_id=result.student_id
-                ).all()
-                score = 0.0
-                for ans in answers:
-                    if ans.selected_option:
-                        score += marks_correct if ans.is_correct else marks_incorrect
-                result.score = round(score, 2)
-                result.total_questions = len(quiz.questions)
+            # 3 & 4. Regrade every answer and recompute every result, logging changes.
+            _regrade_quiz_results(quiz, professor_id=session['user_id'], log_changes=True)
 
             db.session.commit()
-            flash("All student answers have been regraded.", "info")
+            flash('Quiz and questions updated successfully. Student answers were regraded.', 'success')
 
         except Exception as e:
             db.session.rollback()
@@ -1259,8 +1557,8 @@ def delete_question(question_id):
     question = Question.query.get_or_404(question_id)
 
     # Check: is this question part of the logged-in professor's quiz?
-    quiz = Quiz.query.get(question.quiz_id)
-    if quiz.professor_id != session['user_id']:
+    quiz = db.session.get(Quiz, question.quiz_id)
+    if quiz is None or quiz.professor_id != session['user_id']:
         flash("Unauthorized to delete this question.", "danger")
         return redirect(url_for('professor_dashboard'))
 
@@ -1269,6 +1567,9 @@ def delete_question(question_id):
             synchronize_session=False
         )
         db.session.delete(question)
+        db.session.flush()
+        quiz.last_updated = datetime.utcnow()
+        _regrade_quiz_results(quiz, professor_id=session['user_id'], log_changes=True)
         db.session.commit()
         flash("Question deleted successfully!", "success")
     except Exception as e:
@@ -1282,32 +1583,7 @@ def delete_question(question_id):
 @professor_required
 def regrade_quiz(quiz_id):
     quiz = _owned_quiz_or_404(quiz_id)
-    results = Result.query.filter_by(quiz_id=quiz_id).all()
-    professor_id = session['user_id']
-    marks_correct, marks_incorrect = _marks_scheme(quiz)
-
-    for result in results:
-        student_id = result.student_id
-        answers = StudentAnswer.query.filter_by(quiz_id=quiz_id, student_id=student_id).all()
-        new_score = 0.0
-        for ans in answers:
-            if not ans.selected_option:
-                continue
-            new_score += marks_correct if ans.is_correct else marks_incorrect
-        new_score = round(new_score, 2)
-
-        if result.score != new_score:
-            db.session.add(RegradeLog(
-                quiz_id=quiz_id,
-                student_id=student_id,
-                old_score=result.score,
-                new_score=new_score,
-                regraded_by=professor_id
-            ))
-
-        result.score = new_score
-        result.total_questions = len(quiz.questions)
-
+    _regrade_quiz_results(quiz, professor_id=session['user_id'], log_changes=True)
     db.session.commit()
     flash('Regrading and logging completed.', 'success')
     return redirect(url_for('view_quiz_results', quiz_id=quiz_id))
@@ -1454,16 +1730,37 @@ def view_quiz_results(quiz_id):
 @student_required
 def student_dashboard():
     user_id = session.get('user_id')
-    active_session = QuizSession.query.filter_by(student_id=user_id, submitted=False).first()
-    if active_session:
-        # Ignore/clean up sessions for quizzes that were deleted.
+    active_sessions = QuizSession.query.filter_by(
+        student_id=user_id, submitted=False
+    ).order_by(QuizSession.start_time.desc()).all()
+    ongoing_quiz_id = None
+    cleaned_up = False
+
+    for active_session in active_sessions:
         active_quiz = db.session.get(Quiz, active_session.quiz_id)
         if active_quiz is None:
+            # Ignore/clean up sessions for quizzes that were deleted.
             db.session.delete(active_session)
-            db.session.commit()
-        else:
-            flash("You have an ongoing quiz. Complete it before accessing the dashboard.", "warning")
-            return redirect(url_for('take_quiz', quiz_id=active_session.quiz_id))
+            cleaned_up = True
+            continue
+        if active_quiz.deadline and datetime.utcnow() > active_quiz.deadline:
+            # Finalize instead of redirecting back and forth forever.
+            _finalize_attempt(user_id, active_quiz, active_session, _session_answers(active_session))
+            flash(f"Time is up! Your quiz '{active_quiz.title}' was auto-submitted.", "info")
+            continue
+        if not active_quiz.questions:
+            db.session.delete(active_session)
+            cleaned_up = True
+            continue
+        if ongoing_quiz_id is None:
+            ongoing_quiz_id = active_quiz.id
+
+    if cleaned_up:
+        db.session.commit()
+
+    if ongoing_quiz_id:
+        flash("You have an ongoing quiz. Complete it before accessing the dashboard.", "warning")
+        return redirect(url_for('take_quiz', quiz_id=ongoing_quiz_id))
 
     # Get all quizzes and mark which ones the student has taken
     quizzes = Quiz.query.order_by(Quiz.created_at.desc()).all()
@@ -1483,7 +1780,7 @@ def student_dashboard():
 @app.route('/professor/quiz/<int:quiz_id>/reset/<string:student_username>', methods=['POST'])
 @professor_required
 def reset_student_quiz(quiz_id, student_username):
-    _owned_quiz_or_404(quiz_id)
+    quiz = _owned_quiz_or_404(quiz_id)
     student = User.query.filter_by(username=student_username).first()
     if not student:
         flash("❌ Student not found.", "danger")
@@ -1502,6 +1799,8 @@ def reset_student_quiz(quiz_id, student_username):
         QuizSession.query.filter_by(quiz_id=quiz_id, student_id=student.id).delete(
             synchronize_session=False
         )
+        # A fresh attempt must not inherit an already-released report.
+        quiz.report_released = False
 
         db.session.commit()
         flash(f"✅ Quiz reset successfully for {student_username}.", "success")
@@ -1515,13 +1814,14 @@ def reset_student_quiz(quiz_id, student_username):
 @app.route('/professor/quiz/<int:quiz_id>/reset_all', methods=['POST'])
 @professor_required
 def reset_all_students(quiz_id):
-    _owned_quiz_or_404(quiz_id)
+    quiz = _owned_quiz_or_404(quiz_id)
 
     try:
         RegradeLog.query.filter_by(quiz_id=quiz_id).delete(synchronize_session=False)
         Result.query.filter_by(quiz_id=quiz_id).delete(synchronize_session=False)
         StudentAnswer.query.filter_by(quiz_id=quiz_id).delete(synchronize_session=False)
         QuizSession.query.filter_by(quiz_id=quiz_id).delete(synchronize_session=False)
+        quiz.report_released = False
 
         db.session.commit()
         flash("✅ All student attempts have been fully reset.", "success")
@@ -1539,16 +1839,8 @@ def reset_all_students(quiz_id):
 @app.route('/student/quiz/<int:quiz_id>/enter_code', methods=['GET', 'POST'])
 @student_required
 def enter_quiz_code(quiz_id):
-    quiz = Quiz.query.get_or_404(quiz_id)
-
-    if request.method == 'POST':
-        entered_code = (request.form.get('access_code') or '').strip()
-        if quiz.access_code and entered_code == quiz.access_code:
-            session[f'quiz_code_passed_{quiz_id}'] = True
-            return redirect(url_for('take_quiz', quiz_id=quiz_id))
-        flash("Incorrect access code.", "danger")
-
-    return render_template("enter_quiz_code.html", quiz=quiz)
+    # Legacy alias kept for old links; delegate to the canonical access route.
+    return access_quiz(quiz_id)
 
 
 
@@ -1559,7 +1851,7 @@ def take_quiz(quiz_id):
     quiz = Quiz.query.get_or_404(quiz_id)
 
     # Access-code gate: the /access route is not the only way in.
-    if quiz.access_code and not session.get(f'quiz_code_passed_{quiz_id}'):
+    if quiz.access_code and session.get(f'quiz_code_passed_{quiz_id}') != quiz.access_code:
         return redirect(url_for('access_quiz', quiz_id=quiz_id))
 
     # Block if already submitted
@@ -1570,19 +1862,29 @@ def take_quiz(quiz_id):
             return redirect(url_for("student_quiz_report", quiz_id=quiz_id))
         return redirect(url_for("student_dashboard"))
 
-    # Deadline check
-    if quiz.deadline and datetime.utcnow() > quiz.deadline:
-        flash("The quiz deadline has passed.", "danger")
-        return redirect(url_for("student_dashboard"))
-
     all_questions = list(quiz.questions)
     total_questions = len(all_questions)
+
+    # Look up any existing session before handling the deadline so an expired
+    # attempt is auto-submitted instead of bouncing back to the dashboard.
+    quiz_session = QuizSession.query.filter_by(student_id=user_id, quiz_id=quiz_id).first()
+    if quiz_session and quiz_session.submitted:
+        flash("You have already submitted this quiz.", "warning")
+        return redirect(url_for("student_dashboard"))
+
+    if quiz.deadline and datetime.utcnow() > quiz.deadline:
+        if quiz_session:
+            _finalize_attempt(user_id, quiz, quiz_session, _session_answers(quiz_session))
+            flash("Time is up! Your quiz was auto-submitted.", "info")
+        else:
+            flash("The quiz deadline has passed.", "danger")
+        return redirect(url_for("student_dashboard"))
+
     if total_questions == 0:
         flash("This quiz does not have any questions yet.", "warning")
         return redirect(url_for("student_dashboard"))
 
-    # Get/Create QuizSession
-    quiz_session = QuizSession.query.filter_by(student_id=user_id, quiz_id=quiz_id).first()
+    # Create QuizSession on first entry
     if not quiz_session:
         quiz_session = QuizSession(
             student_id=user_id,
@@ -1595,11 +1897,6 @@ def take_quiz(quiz_id):
         )
         db.session.add(quiz_session)
         db.session.commit()
-
-    # Prevent retake
-    if quiz_session.submitted:
-        flash("You have already submitted this quiz.", "warning")
-        return redirect(url_for("student_dashboard"))
 
     # Remaining time logic
     started = quiz_session.start_time or datetime.utcnow()
@@ -1829,41 +2126,30 @@ def take_quiz(quiz_id):
 
 
 
-def reconcile_session_with_current_questions(quiz_id):
-    """Ensure session['question_order'] and saved_answers remain valid after quiz is edited."""
-    q_order_key = f"question_order_{quiz_id}"
-    saved_answers_key = f"saved_answers_{quiz_id}"
-
-    current_q_ids = {q.id for q in Question.query.filter_by(quiz_id=quiz_id).all()}
-
-    # Reconcile question order
-    session_order = session.get(q_order_key, [])
-    filtered_order = [qid for qid in session_order if qid in current_q_ids]
-    session[q_order_key] = filtered_order
-
-    # Reconcile saved answers
-    saved = session.get(saved_answers_key, {})
-    filtered_answers = {}
-    for qid, ans in saved.items():
-        try:
-            if int(qid) in current_q_ids:
-                filtered_answers[qid] = ans
-        except (TypeError, ValueError):
-            continue
-    session[saved_answers_key] = filtered_answers
-
-    session.modified = True
+def _attempt_time_expired(quiz, session_obj):
+    if quiz.deadline and datetime.utcnow() > quiz.deadline:
+        return True
+    if quiz.time_limit and session_obj:
+        started = session_obj.start_time or datetime.utcnow()
+        elapsed = (datetime.utcnow() - started).total_seconds()
+        return elapsed >= quiz.time_limit * 60
+    return False
 
 
-
-@app.route("/quiz/<int:quiz_id>/auto_submit")
+@app.route("/quiz/<int:quiz_id>/auto_submit", methods=["POST"])
 @student_required
 def auto_submit_quiz(quiz_id):
     user_id = session.get("user_id")
     quiz = Quiz.query.get_or_404(quiz_id)
+    if quiz.access_code and session.get(f'quiz_code_passed_{quiz_id}') != quiz.access_code:
+        return redirect(url_for('access_quiz', quiz_id=quiz_id))
     session_obj = QuizSession.query.filter_by(student_id=user_id, quiz_id=quiz_id).first()
     if not session_obj or session_obj.submitted:
         return redirect(url_for("student_dashboard"))
+
+    if not _attempt_time_expired(quiz, session_obj):
+        flash("Your quiz time is not over yet.", "warning")
+        return redirect(url_for("take_quiz", quiz_id=quiz_id))
 
     _finalize_attempt(user_id, quiz, session_obj, _session_answers(session_obj))
     flash("Time is up! Your quiz was auto-submitted.", "info")
@@ -1874,15 +2160,37 @@ def auto_submit_quiz(quiz_id):
 @student_required
 def autosave(quiz_id):
     user_id = session.get("user_id")
+    quiz = Quiz.query.get_or_404(quiz_id)
+    if quiz.access_code and session.get(f'quiz_code_passed_{quiz_id}') != quiz.access_code:
+        return jsonify({"status": "failed", "error": "Access code required"}), 403
+
     data = request.get_json(silent=True) or {}
-    question_id = str(data.get("question_id"))
+    try:
+        question_id_int = int(data.get("question_id"))
+    except (TypeError, ValueError):
+        return jsonify({"status": "failed", "error": "Invalid question id"}), 400
+    question = db.session.get(Question, question_id_int)
+    if not question or question.quiz_id != quiz_id:
+        return jsonify({"status": "failed", "error": "Question not found"}), 404
+    question_id = str(question_id_int)
+
     selected_option = data.get("selected_option")
+    if selected_option in (None, ''):
+        selected_option = None
+    else:
+        selected_option = str(selected_option).strip().lower()
+        if selected_option not in ('a', 'b', 'c', 'd'):
+            return jsonify({"status": "failed", "error": "Invalid option"}), 400
 
     session_obj = QuizSession.query.filter_by(student_id=user_id, quiz_id=quiz_id).first()
     if session_obj and not session_obj.submitted:
+        if _attempt_time_expired(quiz, session_obj):
+            _finalize_attempt(user_id, quiz, session_obj, _session_answers(session_obj))
+            flash("Time is up! Your quiz was auto-submitted.", "info")
+            return jsonify({"status": "failed", "error": "Time is up"}), 400
         saved = _session_answers(session_obj)
         if selected_option:
-            saved[question_id] = str(selected_option).lower()
+            saved[question_id] = selected_option
         else:
             saved.pop(question_id, None)
         session_obj.saved_answers = saved
@@ -1893,11 +2201,15 @@ def autosave(quiz_id):
 
 
 @app.route('/quiz_results/<int:quiz_id>')
-@login_required
+@student_required
 def quiz_results(quiz_id):
     user_id = session.get('user_id')
     quiz = Quiz.query.get_or_404(quiz_id)
     result = Result.query.filter_by(student_id=user_id, quiz_id=quiz_id).first_or_404()
+
+    if not quiz.report_released:
+        flash("Your result has been recorded, but the report has not been released by your professor yet.", "info")
+        return redirect(url_for('student_dashboard'))
 
     questions = Question.query.filter_by(quiz_id=quiz.id).all()
     answers = StudentAnswer.query.filter_by(student_id=user_id, quiz_id=quiz.id).all()
@@ -1946,27 +2258,36 @@ def student_quiz_report(quiz_id):
 
 
 @app.route('/submit_quiz/<int:quiz_id>', methods=['POST'])
-@login_required
+@student_required
 def submit_quiz(quiz_id):
     """Legacy submission endpoint kept for backwards compatibility."""
     user_id = session.get('user_id')
     quiz = Quiz.query.get_or_404(quiz_id)
 
-    if session.get('user_role') != 'student':
-        flash('Only students can submit quizzes.', 'danger')
-        return redirect(url_for('index'))
+    if quiz.access_code and session.get(f'quiz_code_passed_{quiz_id}') != quiz.access_code:
+        flash('Please enter the quiz access code first.', 'warning')
+        return redirect(url_for('access_quiz', quiz_id=quiz.id))
 
     if Result.query.filter_by(student_id=user_id, quiz_id=quiz.id).first():
         flash('You have already taken this quiz.', 'warning')
         return redirect(url_for('student_dashboard'))
 
     session_obj = QuizSession.query.filter_by(student_id=user_id, quiz_id=quiz.id).first()
+    if session_obj and session_obj.submitted:
+        flash('You have already submitted this quiz.', 'warning')
+        return redirect(url_for('student_dashboard'))
     if not session_obj:
-        session_obj = QuizSession(
-            student_id=user_id, quiz_id=quiz.id, saved_answers={}, submitted=False
-        )
-        db.session.add(session_obj)
-        db.session.flush()
+        flash('Please start the quiz before submitting it.', 'warning')
+        return redirect(url_for('take_quiz', quiz_id=quiz.id))
+
+    if not quiz.questions:
+        flash('This quiz does not have any questions yet.', 'warning')
+        return redirect(url_for('student_dashboard'))
+
+    if _attempt_time_expired(quiz, session_obj):
+        _finalize_attempt(user_id, quiz, session_obj, _session_answers(session_obj))
+        flash('Time is up! Your quiz was auto-submitted.', 'info')
+        return redirect(url_for('quiz_results', quiz_id=quiz.id))
 
     submitted_answers = {}
     for question in quiz.questions:
@@ -2053,9 +2374,16 @@ def save_answer():
         else:
             selected_option = None
 
+        quiz = db.session.get(Quiz, quiz_id)
+        if quiz is None:
+            return jsonify({'success': False, 'error': 'Quiz not found'}), 404
+
         question = db.session.get(Question, question_id)
         if not question or question.quiz_id != quiz_id:
             return jsonify({'success': False, 'error': 'Question not found'}), 404
+
+        if quiz.access_code and session.get(f'quiz_code_passed_{quiz_id}') != quiz.access_code:
+            return jsonify({'success': False, 'error': 'Access code required'}), 403
 
         # Do not accept answers after submission.
         if Result.query.filter_by(student_id=user_id, quiz_id=quiz_id).first():
@@ -2064,6 +2392,11 @@ def save_answer():
         quiz_session = QuizSession.query.filter_by(student_id=user_id, quiz_id=quiz_id).first()
         if not quiz_session or quiz_session.submitted:
             return jsonify({'success': False, 'error': 'No active quiz session'}), 400
+
+        if _attempt_time_expired(quiz, quiz_session):
+            _finalize_attempt(user_id, quiz, quiz_session, _session_answers(quiz_session))
+            flash("Time is up! Your quiz was auto-submitted.", "info")
+            return jsonify({'success': False, 'error': 'Time is up. Quiz auto-submitted.'}), 400
 
         question_key = str(question_id)
 
@@ -2093,13 +2426,17 @@ def save_answer():
             question_id=question_id
         ).first()
 
-        if answer:
+        if selected_option is None:
+            # Clearing an answer removes the row so it is not counted as wrong.
+            if answer:
+                db.session.delete(answer)
+        elif answer:
             answer.selected_option = selected_option
             answer.is_correct = bool(
-                selected_option and question.correct_option
+                question.correct_option
                 and selected_option == question.correct_option.lower()
             )
-        elif selected_option:
+        else:
             db.session.add(StudentAnswer(
                 student_id=user_id,
                 quiz_id=quiz_id,
@@ -2134,9 +2471,14 @@ def get_quiz_analytics():
 
     for quiz in quizzes:
         results = Result.query.filter_by(quiz_id=quiz.id).all()
-        scores = [r.score for r in results]
+        marks_correct, _ = _marks_scheme(quiz)
+        percentages = []
+        for r in results:
+            max_marks = (r.total_questions or 0) * marks_correct
+            pct = (r.score * 100 / max_marks) if max_marks > 0 else 0
+            percentages.append(max(0.0, min(100.0, pct)))
         attempts = len(results)
-        average_score = round(sum(scores) / attempts, 2) if attempts else 0
+        average_score = round(sum(percentages) / attempts, 2) if attempts else 0
 
         analytics.append({
             'quiz_title': quiz.title,

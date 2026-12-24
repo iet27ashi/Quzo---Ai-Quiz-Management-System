@@ -4,14 +4,34 @@
 <div class="container mt-4">
     <h2>Edit Quiz: {{ quiz.title }}</h2>
     <form method="POST" enctype="multipart/form-data">
+        <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+        <input type="hidden" name="timezone_offset" id="timezone_offset" value="">
         <div class="mb-3">
             <label for="quiz_title" class="form-label">Quiz Title</label>
             <input type="text" class="form-control" name="quiz_title" id="quiz_title" value="{{ quiz.title }}" required>
         </div>
-<div class="mb-3">
-    <label for="time_limit" class="form-label">Time Limit (minutes)</label>
-    <input type="number" class="form-control" name="time_limit" id="time_limit" min="1"
-           value="{{ quiz.time_limit if quiz.time_limit is not none else '' }}">
+<div class="row">
+    <div class="col-md-6 mb-3">
+        <label for="time_limit" class="form-label">Time Limit (minutes)</label>
+        <input type="number" class="form-control" name="time_limit" id="time_limit" min="1"
+               value="{{ quiz.time_limit if quiz.time_limit is not none else '' }}">
+    </div>
+    <div class="col-md-6 mb-3">
+        <label for="deadline" class="form-label">Deadline (optional)</label>
+        <input type="datetime-local" class="form-control" name="deadline" id="deadline"
+               data-utc="{{ quiz.deadline.strftime('%Y-%m-%dT%H:%M:%SZ') if quiz.deadline else '' }}"
+               value="">
+    </div>
+    <div class="col-md-6 mb-3">
+        <label for="marks_correct" class="form-label">Marks for Correct</label>
+        <input type="number" step="0.1" class="form-control" name="marks_correct" id="marks_correct"
+               value="{{ quiz.marks_correct if quiz.marks_correct is not none else 1.0 }}" required>
+    </div>
+    <div class="col-md-6 mb-3">
+        <label for="marks_incorrect" class="form-label">Negative Marks</label>
+        <input type="number" step="0.1" max="0" class="form-control" name="marks_incorrect" id="marks_incorrect"
+               value="{{ quiz.marks_incorrect if quiz.marks_incorrect is not none else 0.0 }}" required>
+    </div>
 </div>
 
 <div class="mb-3">
@@ -29,17 +49,12 @@
 
         {% for question in questions %}
         <hr>
-        <!-- Remove the nested <form> -->
-
-    <div class="d-flex justify-content-between align-items-center">
-    <h5>Question {{ loop.index }}</h5>
-
-    <!-- <button type="button"
-        class="btn btn-sm btn-outline-danger"
-        onclick="deleteQuestion({{ question.id }})">
-    <i class="fas fa-trash-alt"></i> Delete Question
-    </button> -->
-
+        <div class="existing-question-block border rounded p-3 mb-3" id="existing-question-{{ question.id }}">
+    <div class="d-flex justify-content-between align-items-center mb-2">
+    <h5 class="mb-0">Question {{ loop.index }}</h5>
+    <button type="button" class="btn btn-sm btn-outline-danger remove-existing-btn">
+        <i class="fas fa-trash-alt"></i> Remove
+    </button>
 </div>
 
 
@@ -100,36 +115,30 @@
                 <option value="d" {% if question.correct_option == 'd' %}selected{% endif %}>D</option>
             </select>
         </div>
+        </div>
         {% endfor %}
-    
-        <button type="submit" class="btn btn-primary mt-3">save.</button>
+
+        <hr>
+        <h4>Add New Questions</h4>
+        <div id="new-questions-container"></div>
+        <button type="button" class="btn btn-outline-secondary mb-3" id="add-new-question-btn">
+            ➕ Add Another Question
+        </button>
+        <br>
+        <button type="submit" class="btn btn-primary mt-3">Save Changes</button>
         <a href="{{ url_for('professor_dashboard') }}" class="btn btn-secondary mt-3">Cancel</a>
     </form>
 </div>
-<form id="deleteForm" method="POST" style="display:none;"></form>
 
 <script>
 function deleteQuestion(qid) {
     if (confirm('Are you sure you want to delete this question? This action cannot be undone.')) {
-        fetch(`/professor/question/${qid}/delete`, { method: 'POST' })
+        fetch(`/professor/question/${qid}/delete`, {
+            method: 'POST',
+            headers: { 'X-CSRFToken': document.querySelector('meta[name="csrf-token"]').content }
+        })
             .then(response => window.location.reload())
             .catch(error => console.error('Error deleting question:', error));
-    }
-}
-
-function handleToggle(selectElem, qid) {
-    const textDiv = document.getElementById(`text_div_${qid}`);
-    const imageDiv = document.getElementById(`image_div_${qid}`);
-
-    if (selectElem.value === 'both') {
-        textDiv.style.display = 'block';
-        imageDiv.style.display = 'block';
-    } else if (selectElem.value === 'text') {
-        textDiv.style.display = 'block';
-        imageDiv.style.display = 'none';
-    } else if (selectElem.value === 'image') {
-        textDiv.style.display = 'none';
-        imageDiv.style.display = 'block';
     }
 }
 
@@ -142,14 +151,72 @@ function generateRandomCode() {
     document.getElementById('access_code').value = result;
 }
 
-// Set initial visibility on page load
-window.onload = function() {
-    document.querySelectorAll('.question-block').forEach(block => {
-        const qid = block.id.split('-')[1];
-        const select = document.querySelector(`#${block.id} select`);
-        if (select) handleToggle(select, qid);
+document.addEventListener('DOMContentLoaded', function () {
+    document.getElementById('timezone_offset').value = new Date().getTimezoneOffset();
+
+    const deadlineInput = document.getElementById('deadline');
+    if (deadlineInput && deadlineInput.dataset.utc) {
+        const dt = new Date(deadlineInput.dataset.utc);
+        if (!isNaN(dt.getTime())) {
+            const pad = value => String(value).padStart(2, '0');
+            deadlineInput.value = `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}T${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+        }
+    }
+
+    document.querySelectorAll('.remove-existing-btn').forEach(btn => {
+        btn.addEventListener('click', function () {
+            if (confirm('Remove this question? Its answers will also be deleted when you save.')) {
+                const block = this.closest('.existing-question-block');
+                if (block) block.remove();
+            }
+        });
     });
-};
+
+    let newQuestionCount = 0;
+    const newQuestionsContainer = document.getElementById('new-questions-container');
+    const addNewQuestionBtn = document.getElementById('add-new-question-btn');
+    if (addNewQuestionBtn && newQuestionsContainer) {
+        addNewQuestionBtn.addEventListener('click', function () {
+            newQuestionCount += 1;
+            const n = newQuestionCount;
+            const block = document.createElement('div');
+            block.className = 'new-question-block border rounded p-3 mb-3';
+            block.innerHTML = `
+                <div class="d-flex justify-content-between align-items-center mb-2">
+                    <h5 class="mb-0">New Question</h5>
+                    <button type="button" class="btn btn-sm btn-outline-danger remove-new-btn">Remove</button>
+                </div>
+                <div class="mb-3">
+                    <label class="form-label">Question Text</label>
+                    <textarea class="form-control" name="new_q${n}_text" rows="2"></textarea>
+                </div>
+                <div class="mb-3">
+                    <label class="form-label">Question Image (optional)</label>
+                    <input type="file" class="form-control" name="new_q${n}_image" accept="image/*">
+                </div>
+                <div class="row g-3">
+                    ${['a','b','c','d'].map(opt => `
+                        <div class="col-md-6">
+                            <label class="form-label">Option ${opt.toUpperCase()}</label>
+                            <input type="text" class="form-control" name="new_q${n}_opt_${opt}" required>
+                        </div>`).join('')}
+                </div>
+                <div class="mt-3">
+                    <label class="form-label">Correct Option</label>
+                    <select class="form-select" name="new_q${n}_correct" required>
+                        <option disabled selected value="">Choose...</option>
+                        <option value="a">A</option>
+                        <option value="b">B</option>
+                        <option value="c">C</option>
+                        <option value="d">D</option>
+                    </select>
+                </div>
+            `;
+            newQuestionsContainer.appendChild(block);
+            block.querySelector('.remove-new-btn').addEventListener('click', () => block.remove());
+        });
+    }
+});
 </script>
 
 {% endblock %}

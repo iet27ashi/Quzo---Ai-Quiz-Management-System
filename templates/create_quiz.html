@@ -3,6 +3,8 @@
 <h2 class="mb-4">Create New Quiz</h2>
 
 <form method="POST" action="{{ url_for('create_quiz') }}" enctype="multipart/form-data" id="quiz-form" class="card p-4 shadow-sm">
+  <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+  <input type="hidden" name="timezone_offset" id="timezone_offset" value="">
   <div class="mb-3">
     <label for="quiz_title" class="form-label">Quiz Title</label>
     <input type="text" class="form-control" id="quiz_title" name="quiz_title" required>
@@ -13,13 +15,17 @@
       <label for="time_limit" class="form-label">Time Limit (minutes)</label>
       <input type="number" class="form-control" name="time_limit" id="time_limit" min="1" placeholder="Optional">
     </div>
-    <div class="col-md-3 mb-3">
+    <div class="col-md-6 mb-3">
+      <label for="deadline" class="form-label">Deadline (optional)</label>
+      <input type="datetime-local" class="form-control" name="deadline" id="deadline">
+    </div>
+    <div class="col-md-6 mb-3">
       <label for="marks_correct" class="form-label">Marks for Correct</label>
       <input type="number" step="0.1" class="form-control" name="marks_correct" id="marks_correct" value="4" required>
     </div>
-    <div class="col-md-3 mb-3">
+    <div class="col-md-6 mb-3">
       <label for="marks_incorrect" class="form-label">Negative Marks</label>
-      <input type="number" step="0.1" class="form-control" name="marks_incorrect" id="marks_incorrect" value="-1" required>
+      <input type="number" step="0.1" max="0" class="form-control" name="marks_incorrect" id="marks_incorrect" value="-1" required>
     </div>
   </div>
 
@@ -68,6 +74,7 @@
 </form>
 
 <script>
+document.getElementById('timezone_offset').value = new Date().getTimezoneOffset();
 let questionCount = 1;
 const questionsContainer = document.getElementById('questions-container');
 const addQuestionBtn = document.getElementById('add-question-btn');

@@ -58,6 +58,7 @@
 
   <div class="col-12 col-lg-9 mb-3">
     <form method="POST" action="{{ url_for('take_quiz', quiz_id=quiz.id) }}" id="quizForm" data-remaining-seconds="{{ remaining_seconds|default(0, true) }}" data-questions-count="{{ questions|length }}" data-quiz-id="{{ quiz.id }}" data-csrf-token="{{ csrf_token() if csrf_token is defined else '' }}">
+      <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
       {% for question in questions %}
       <div class="question-card card mb-4 {% if not loop.first %}d-none{% endif %}" data-index="{{ loop.index }}" id="questionCard_{{ loop.index }}">
         <div class="card-header d-flex justify-content-between align-items-center">
@@ -82,7 +83,7 @@
                    name="q_{{ question.id }}"
                    id="q{{ question.id }}_{{ opt }}"
                    value="{{ opt }}"
-                   {% if saved == opt %}checked{% endif %}>
+                   {% if saved == opt %}checked data-waschecked="true"{% endif %}>
             <label class="form-check-label" for="q{{ question.id }}_{{ opt }}">
               {{ opt|upper }}) {{ option_map[question.id][opt] }}
             </label>
@@ -257,6 +258,10 @@ document.addEventListener('DOMContentLoaded', function() {
         body: JSON.stringify({ quiz_id: quizId, question_id: qid, selected_option: selected_option })
       }).then(response => response.json())
         .then(data => {
+          if (!data.success && data.error && data.error.includes('Time is up')) {
+            window.location.href = `/quiz_results/${quizId}`;
+            return;
+          }
           if (data.success) {
             const navBtn = document.querySelector(`#navBtn_${qid}`);
             if (navBtn) {
@@ -300,15 +305,15 @@ document.addEventListener('DOMContentLoaded', function() {
       });
     });
 
-    let pollInterval = setInterval(() => {
+    const pollInterval = setInterval(() => {
         fetch(`/quiz/${quizId}/check_update`)
             .then(res => res.json())
             .then(data => {
                 if (data.reload) {
-                    clearInterval(pollInterval);
                     const changed = data.changed_indexes?.join(', ') || 'some questions';
                     const msg = `⚠️ Question(s) ${changed} were updated by the professor.\n\nDo you want to reload now to see changes?`;
                     if (confirm(msg)) {
+                        clearInterval(pollInterval);
                         fetch(`/quiz/${quizId}/mark_seen`, {
                             method: "POST",
                             headers: {
