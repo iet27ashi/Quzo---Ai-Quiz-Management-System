@@ -17,11 +17,12 @@ from io import StringIO
 
 try:
     from dotenv import load_dotenv
-    load_dotenv()
+    # Windows editors often save .env with a UTF-8 BOM, which would otherwise
+    # become part of the first key name (e.g. "\ufeffSECRET_KEY").
+    load_dotenv(encoding='utf-8-sig')
 except ImportError:  # pragma: no cover - python-dotenv is in requirements.txt
     pass
 
-import google.generativeai as genai
 from flask import (
     Flask,
     abort,
@@ -69,13 +70,6 @@ app = Flask(__name__)
 app.config.from_object(Config)
 db.init_app(app)
 migrate = Migrate(app, db)
-
-# Configure Gemini API only when a key is actually configured.
-if app.config.get('GEMINI_API_KEY'):
-    try:
-        genai.configure(api_key=app.config['GEMINI_API_KEY'])
-    except Exception as e:  # pragma: no cover - network/provider specific
-        print(f"Error configuring Gemini API: {e}")
 
 # Make sure the upload directory exists. On Vercel this points at /tmp.
 try:
@@ -591,6 +585,37 @@ def _google_redirect_uri():
     )
 
 
+def _google_redirect_origin():
+    """Return the canonical origin browsers must use for the OAuth flow.
+
+    The state token is kept in the Flask session cookie, which is scoped to the
+    host that started the flow. If GOOGLE_REDIRECT_URI points at a different
+    host (for example localhost while the app was opened on 127.0.0.1), start
+    the flow on the redirect URI's origin so the cookie is available when
+    Google sends the browser back.
+    """
+    configured = current_app.config.get('GOOGLE_REDIRECT_URI')
+    if not configured:
+        return None
+    parsed = urllib.parse.urlparse(configured)
+    if not parsed.scheme or not parsed.netloc:
+        return None
+    return f'{parsed.scheme}://{parsed.netloc}'
+
+
+def _normalise_origin(origin):
+    parsed = urllib.parse.urlparse(origin)
+    scheme = (parsed.scheme or '').lower()
+    host = (parsed.hostname or '').lower()
+    port = parsed.port
+    if port and not (
+        (scheme == 'http' and port == 80)
+        or (scheme == 'https' and port == 443)
+    ):
+        host = f'{host}:{port}'
+    return scheme, host
+
+
 @app.route('/login', methods=['GET', 'POST'])
 def login():
     if 'user_id' in session:
@@ -625,6 +650,14 @@ def google_login():
     if not _google_oauth_configured():
         flash('Google sign-in is not configured. Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.', 'warning')
         return redirect(url_for('login'))
+
+    canonical_origin = _google_redirect_origin()
+    current_origin = f'{request.scheme}://{request.host}'
+    if canonical_origin and _normalise_origin(canonical_origin) != _normalise_origin(current_origin):
+        target = f"{canonical_origin.rstrip('/')}{url_for('google_login')}"
+        if request.query_string:
+            target = f"{target}?{request.query_string.decode('utf-8')}"
+        return redirect(target)
 
     role = (request.args.get('role') or '').strip().lower()
     if role not in ('student', 'professor'):

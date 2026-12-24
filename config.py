@@ -39,7 +39,9 @@ class Config:
     # hosting provider's environment variables.
     SECRET_KEY = os.environ.get('SECRET_KEY') or 'dev-only-insecure-secret-change-me'
 
-    GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY')
+    GROQ_API_KEY = os.environ.get('GROQ_API_KEY')
+    GROQ_MODEL = os.environ.get('GROQ_MODEL') or 'openai/gpt-oss-120b'
+    GROQ_MAX_TOKENS = int(os.environ.get('GROQ_MAX_TOKENS') or 8192)
 
     # Google OAuth 2.0 (optional). Create credentials in Google Cloud Console
     # and add the callback URL to the authorized redirect URIs.

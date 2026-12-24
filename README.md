@@ -11,7 +11,7 @@ You can access a live demo of this application at: [https://quzo.vercel.app](htt
 ### For Professors
 - Create and manage quizzes with multiple-choice questions
 - Set time limits and deadlines for quizzes
-- Generate quizzes using AI (Gemini API integration)
+- Generate quizzes using AI (Groq API integration)
 - View detailed quiz results and analytics
 - Export quiz results to CSV or PDF
 - Regrade quizzes and review a full regrade log
@@ -27,7 +27,7 @@ You can access a live demo of this application at: [https://quzo.vercel.app](htt
 
 - Python 3.10+ (3.12 is recommended; this is what Vercel uses)
 - pip
-- A Gemini API key (only needed for AI quiz generation)
+- A Groq API key (only needed for AI quiz generation)
 - PostgreSQL database for production (optional but strongly recommended)
 
 ## Local Installation
@@ -56,8 +56,9 @@ You can access a live demo of this application at: [https://quzo.vercel.app](htt
    | Variable | Required | Description |
    | --- | --- | --- |
    | `SECRET_KEY` | Production: yes | Long random string used to sign sessions. Generate with `python -c "import secrets; print(secrets.token_hex(32))"`. |
-   | `GEMINI_API_KEY` | No | Single Google Gemini key for AI quiz generation. |
-   | `GEMINI_API_KEYS` | No | Comma-separated list of Gemini keys for rotation. Takes precedence when set. |
+   | `GROQ_API_KEY` | No | Single Groq API key for AI quiz generation. |
+   | `GROQ_API_KEYS` | No | Comma-separated list of Groq keys for rotation. Takes precedence when set. |
+   | `GROQ_MODEL` | No | Groq chat model to use. Defaults to `openai/gpt-oss-120b`. |
    | `DATABASE_URL` | Production: yes | SQLAlchemy database URL. `postgres://` is normalized automatically. `POSTGRES_URL` / `POSTGRES_PRISMA_URL` / `NEON_DATABASE_URL` are also accepted. |
    | `UPLOAD_FOLDER` | No | Directory for uploaded question images. Defaults to `static/uploads` locally and `/tmp/quzo-uploads` on Vercel. |
    | `GOOGLE_CLIENT_ID` | No | Google OAuth 2.0 Web client ID, enables "Continue with Google" on login/register. |
@@ -122,7 +123,7 @@ In **Vercel → Project → Settings → Environment Variables**, add:
 
 - `SECRET_KEY` (required)
 - `DATABASE_URL` (required for persistent data)
-- `GEMINI_API_KEY` or `GEMINI_API_KEYS` (optional, for AI quiz generation)
+- `GROQ_API_KEY` or `GROQ_API_KEYS` (optional, for AI quiz generation)
 
 Redeploy after adding them so the functions pick them up.
 
@@ -136,7 +137,7 @@ vercel env add DATABASE_URL production
 
 ## Security Notes
 
-- Never commit `.env` or real API keys. This repository previously contained Gemini keys in `api_keys.json`; those keys should be **revoked and rotated** in Google AI Studio.
+- Never commit `.env` or real API keys. This repository previously contained committed API keys in `api_keys.json`; those keys should be **revoked and rotated** with their provider.
 - Set a strong, unique `SECRET_KEY` in production. The built-in fallback is for local development only.
 - The app does not yet include global CSRF protection on forms. Add Flask-WTF/CSRF tokens before exposing sensitive write endpoints publicly.
 - Use HTTPS in production. Cookies are marked `Secure` automatically when `VERCEL` is set.
@@ -148,7 +149,7 @@ vercel env add DATABASE_URL production
 ├── app1.py               # Main application (routes, helpers, CLI entrypoint)
 ├── config.py             # Environment-aware configuration
 ├── models.py             # SQLAlchemy models
-├── api_utils.py          # Gemini key rotation and API helpers
+├── api_utils.py          # Groq key rotation and AI quiz helpers
 ├── wsgi.py               # Flask entrypoint used by Vercel (exports `app`)
 ├── requirements.txt      # Python dependencies
 ├── .vercelignore         # Files excluded from Vercel uploads
@@ -158,8 +159,8 @@ vercel env add DATABASE_URL production
 
 ## AI Integration
 
-1. Get a Gemini API key from [Google AI Studio](https://aistudio.google.com/app/apikey).
-2. Export it as `GEMINI_API_KEY` (or list several in `GEMINI_API_KEYS`).
+1. Get a Groq API key from [Groq Console](https://console.groq.com/keys).
+2. Export it as `GROQ_API_KEY` (or list several in `GROQ_API_KEYS`).
 3. The AI generator becomes available when creating a new quiz.
 
 ## Contributing
@@ -174,5 +175,5 @@ This project is licensed under the MIT License — see the [LICENSE](LICENSE) fi
 
 - Built with [Flask](https://flask.palletsprojects.com/)
 - Uses [SQLAlchemy](https://www.sqlalchemy.org/) for database operations
-- AI features powered by [Google Gemini](https://ai.google.dev/)
+- AI features powered by [Groq](https://groq.com/)
 - Frontend built with Bootstrap 5

@@ -9,8 +9,11 @@ SQLAlchemy>=2.0.36,<2.2
 Flask-Migrate>=4.0,<5
 psycopg2-binary==2.9.10
 
-# Google Generative AI
-google-generativeai==0.8.5
+# Groq AI
+# Uses Groq's OpenAI-compatible REST API (no SDK dependency).
+# Optional Groq settings:
+# GROQ_MODEL=openai/gpt-oss-120b
+# GROQ_MAX_TOKENS=8192
 
 # PDF export
 reportlab==4.2.5

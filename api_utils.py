@@ -1,24 +1,37 @@
 import json
 import os
 import re
+import urllib.error
+import urllib.request
 from datetime import datetime
-
-import google.generativeai as genai
 
 try:
     from dotenv import load_dotenv
-    load_dotenv()
+    load_dotenv(encoding='utf-8-sig')
 except ImportError:  # pragma: no cover - python-dotenv is in requirements.txt
     pass
 
-DEFAULT_MODEL = os.environ.get('GEMINI_MODEL') or 'gemini-2.5-flash'
+GROQ_API_URL = (
+    os.environ.get('GROQ_API_URL')
+    or 'https://api.groq.com/openai/v1/chat/completions'
+)
+DEFAULT_MODEL = os.environ.get('GROQ_MODEL') or 'openai/gpt-oss-120b'
+DEFAULT_MAX_TOKENS = int(os.environ.get('GROQ_MAX_TOKENS') or 8192)
+
+
+class GroqAPIError(RuntimeError):
+    """Error raised when Groq returns an HTTP or payload error."""
+
+    def __init__(self, message, status_code=None):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class APIKeyManager:
-    """Small helper that rotates Gemini API keys.
+    """Small helper that rotates Groq API keys.
 
     Keys are looked up in this order:
-      1. ``GEMINI_API_KEYS`` (comma separated) or ``GEMINI_API_KEY`` env vars.
+      1. ``GROQ_API_KEYS`` (comma separated) or ``GROQ_API_KEY`` env vars.
       2. ``api_keys.json`` (local development convenience only).
 
     On read-only filesystems (Vercel/Lambda) usage counters are kept in
@@ -47,7 +60,7 @@ class APIKeyManager:
             except (OSError, ValueError):
                 self.data = {"keys": [], "key_status": {}}
 
-        env_keys = os.environ.get('GEMINI_API_KEYS') or os.environ.get('GEMINI_API_KEY') or ''
+        env_keys = os.environ.get('GROQ_API_KEYS') or os.environ.get('GROQ_API_KEY') or ''
         for key in env_keys.split(','):
             key = key.strip()
             if key and key not in self.data['keys']:
@@ -129,8 +142,67 @@ def _extract_json(response_text):
     return json.loads(text)
 
 
+def _groq_chat_completion(api_key, prompt, model=None):
+    """Call Groq's OpenAI-compatible chat completions endpoint."""
+    payload = {
+        'model': model or DEFAULT_MODEL,
+        'messages': [
+            {
+                'role': 'system',
+                'content': (
+                    'You are an expert quiz generator. Return only valid JSON '
+                    'matching the schema requested by the user.'
+                ),
+            },
+            {'role': 'user', 'content': prompt},
+        ],
+        'temperature': 0.7,
+        'max_tokens': DEFAULT_MAX_TOKENS,
+        'response_format': {'type': 'json_object'},
+    }
+    request = urllib.request.Request(
+        GROQ_API_URL,
+        data=json.dumps(payload).encode('utf-8'),
+        headers={
+            'Authorization': f'Bearer {api_key}',
+            'Content-Type': 'application/json',
+            'Accept': 'application/json',
+            'User-Agent': 'Quzo/1.0',
+        },
+        method='POST',
+    )
+
+    try:
+        with urllib.request.urlopen(request, timeout=90) as response:
+            data = json.loads(response.read().decode('utf-8'))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode('utf-8', errors='replace')
+        try:
+            error_data = json.loads(detail)
+            message = (error_data.get('error') or {}).get('message') or detail
+        except (ValueError, AttributeError):
+            message = detail
+        raise GroqAPIError(
+            f'Groq API error ({exc.code}): {message}', status_code=exc.code
+        ) from exc
+    except urllib.error.URLError as exc:
+        raise GroqAPIError(f'Could not reach the Groq API: {exc.reason}') from exc
+    except TimeoutError as exc:
+        raise GroqAPIError('The Groq API request timed out.') from exc
+    except json.JSONDecodeError as exc:
+        raise GroqAPIError('The Groq API returned invalid JSON.') from exc
+
+    try:
+        content = data['choices'][0]['message']['content']
+    except (KeyError, IndexError, TypeError) as exc:
+        raise GroqAPIError('The Groq API returned an unexpected response.') from exc
+    if not content or not str(content).strip():
+        raise GroqAPIError('The Groq API returned an empty response.')
+    return content
+
+
 def generate_quiz_questions(topic, num_questions=10, difficulty='medium', max_retries=3):
-    """Generate quiz questions using Gemini with API key rotation.
+    """Generate quiz questions using Groq with API key rotation.
 
     Returns a list of ``{"question_text", "options", "correct_answer"}`` dicts.
     Raises an exception when generation fails after all retries.
@@ -147,9 +219,10 @@ def generate_quiz_questions(topic, num_questions=10, difficulty='medium', max_re
         difficulty, difficulty_descriptions['medium']
     )
 
-    prompt = f"""Create a JSON array of {num_questions} multiple-choice quiz questions on the topic of '{topic}'.
+    prompt = f"""Create {num_questions} multiple-choice quiz questions on the topic of '{topic}'.
     Difficulty Level: {difficulty_instruction}
 
+    Return ONLY a JSON object with a single "questions" key whose value is an array.
     Each question object must have this exact format:
     {{
         "question_text": "The question text here",
@@ -159,7 +232,7 @@ def generate_quiz_questions(topic, num_questions=10, difficulty='medium', max_re
     }}
 
     IMPORTANT RULES:
-    - Return ONLY a JSON array, no additional text or code blocks
+    - Return ONLY valid JSON, no additional text or code blocks
     - Each question must have exactly 4 options
     - The correct_answer must exactly match one of the options
     - Include a difficulty level (easy/medium/hard) for each question
@@ -184,16 +257,14 @@ def generate_quiz_questions(topic, num_questions=10, difficulty='medium', max_re
             api_key = key_manager.get_active_key()
             if not api_key:
                 raise RuntimeError(
-                    'No Gemini API key configured. Set GEMINI_API_KEY (or '
-                    'GEMINI_API_KEYS) in the environment.'
+                    'No Groq API key configured. Set GROQ_API_KEY (or '
+                    'GROQ_API_KEYS) in the environment.'
                 )
 
-            genai.configure(api_key=api_key)
-            model = genai.GenerativeModel(DEFAULT_MODEL)
-            response = model.generate_content(prompt)
+            response_text = _groq_chat_completion(api_key, prompt)
             key_manager.mark_key_used(api_key)
 
-            questions_list = _extract_json(getattr(response, 'text', ''))
+            questions_list = _extract_json(response_text)
 
             if isinstance(questions_list, dict) and 'questions' in questions_list:
                 questions_list = questions_list['questions']
@@ -257,18 +328,16 @@ def generate_quiz_questions(topic, num_questions=10, difficulty='medium', max_re
             error_msg = str(exc).lower()
             print(f"Error on attempt {attempt + 1}: {exc}")
 
-            if 'free tier is not available' in error_msg or 'billing' in error_msg:
-                raise RuntimeError(
-                    'Your Gemini API project does not have access to the free tier. '
-                    'Enable billing in Google AI Studio or use an API key from a '
-                    'project with the Gemini API free tier enabled.'
-                ) from exc
-
-            if api_key and any(
-                keyword in error_msg
-                for keyword in ('quota', 'limit', '429', 'rate limit', 'api key')
+            status_code = getattr(exc, 'status_code', None)
+            if api_key and (
+                status_code in (401, 403, 429)
+                or any(
+                    keyword in error_msg
+                    for keyword in ('quota', 'limit', '429', 'rate limit', 'api key')
+                )
             ):
-                key_manager.mark_key_inactive(api_key, 'quota_exceeded')
+                reason = 'invalid_api_key' if status_code in (401, 403) else 'quota_exceeded'
+                key_manager.mark_key_inactive(api_key, reason)
                 print(f"Marked API key as inactive: {api_key[:10]}...")
 
     raise RuntimeError(
